@@ -11,12 +11,13 @@ It leverages Goose's compile-time function values and trailing-block syntax to w
 - **Zero heap allocations:** Renders directly into any `u8[>..]` buffer on a scope-freed Goose data stack. Reusing the buffer across requests is a single `.clear()` pointer reset.
 - **No macros, no custom template compiler, no LSP glue:** Pure Goose code checked natively by `goose check` and `goose lsp`.
 - **Safe by default:**
-  - `text(...)` escapes `&`, `<`, `>`, `"`, `'`.
-  - `attr(...)` validates attribute names and escapes values.
-  - `href_safe(...)`, `src_safe(...)`, and `action_safe(...)` reject `javascript:`, `data:`, and `vbscript:` schemes (case-insensitive, stripping leading whitespace/control chars) and fall back to `"#"`.
-  - `ds_signals` escapes JSON strings safely for HTML attributes (`write_json_in_attr`, escaping `<`, `>`, `&`, `'`, `"`, `\`, control chars, and U+2028/U+2029).
+  - `text(...)` escapes `&`, `<`, `>`, `"`, `'` and replaces raw NUL (`\x00`) with U+FFFD.
+  - `elem(...)`, `void_elem(...)`, and `attr(...)` validate tag names (WHATWG §13.2.5.6) and attribute names against strict ASCII allow-lists, and escape values.
+  - `url_attr_safe(...)`, `href_safe(...)`, `action_safe(...)`, `formaction_safe(...)`, and `src_safe(...)` enforce a strict URL allow-list (`http`, `https`, `mailto`, `tel`, and relative URLs without leading `\`) while stripping leading and scheme-embedded ASCII whitespace/control bytes—blocking `javascript:`, `data:`, `vbscript:`, `file:`, `blob:`, `about:`, etc.
+  - `comment(...)` neutralizes `>`, `--`, and NUL per WHATWG §13.1.6 so untrusted text cannot break out of HTML comments.
+  - `ds_signals` and `json_script` escape JSON strings safely for HTML attributes and `<script type="application/json">` blocks (`write_json_in_attr`, escaping `<`, `>`, `&`, `'`, `"`, `\`, control chars, and U+2028/U+2029).
   - Raw HTML requires opting into `raw_html_unsafe(...)`.
-- **First-class Datastar & SSE support (`quill.ds`):** Reactive attributes (`ds_on_click`, `ds_on`, `ds_show`, `ds_text`, `ds_bind`, `ds_indicator`, `ds_signals`) plus multi-line-safe `datastar-merge-fragments` SSE framing (`write_sse_merge_fragment_with`) and a standalone static-expression linter (`scripts/lint_static_ds.py`).
+- **First-class Datastar & SSE support (`quill.ds`):** Reactive attributes (`ds_on_click`, `ds_on`, `ds_show`, `ds_text`, `ds_bind`, `ds_indicator`, `ds_signals`), safe `<script type="application/json">` (`json_script`), multi-line-safe `datastar-merge-fragments` SSE framing (`write_sse_merge_fragment_with`), and a standalone static-expression linter (`scripts/lint_static_ds.py`).
 - **Pure & abort-free core primitives:** Verified via `goose check --claims-json` (`effects == []` across all library functions; core escaping/validation primitives proven `aborts == []`).
 
 ---
@@ -221,9 +222,10 @@ fn render_todo_sse(out: u8[>..]&, list_title: const u8[:], items: const TodoItem
    ```
 4. **Element reference:**
    - **Entrypoints:** `quill::render(out) { h => ... }`, `quill::document(out) { h => ... }` (prepends `<!DOCTYPE html>`), `quill::writer(out)`.
-   - **Containers:** `html`, `head`, `body`, `div`, `span`, `p`, `section`, `header`, `main_el`, `nav`, `h1`, `h2`, `h3`, `ul`, `ol`, `li`, `table`, `thead`, `tbody`, `tr`, `th`, `td`, `form`, `label`, `button`, `a`, `template`, plus arbitrary `elem("tag")`.
-   - **Void elements:** `input`, `br`, `hr`, `meta`, `link`, plus arbitrary `void_elem("tag")` (available both with and without a trailing attribute block).
-   - **Attributes & content:** `attr`, `attr_i64`, `bool_attr`, `class_attr`, `id_attr`, `name_attr`, `type_attr`, `value_attr`, `placeholder_attr`, `role_attr`, `for_attr`, `href_safe`, `src_safe`, `action_safe`, `text`, `text_i64`, `text_u64`, `raw_html_unsafe`.
+   - **Containers:** `html`, `head`, `title`, `body`, `div`, `span`, `p`, `section`, `header`, `footer`, `main_el`, `nav`, `article`, `aside`, `h1`–`h6`, `ul`, `ol`, `li`, `table`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td`, `form`, `label`, `button`, `a`, `template`, `select`, `option`, `textarea`, `strong`, `em`, `code`, `pre`, plus arbitrary `elem("tag")`.
+   - **Void elements (all 13 HTML5 voids):** `area`, `base`, `br`, `col`, `embed`, `hr`, `img`, `input`, `link`, `meta`, `source`, `track`, `wbr`, plus arbitrary `void_elem("tag")` (available both with and without a trailing attribute block).
+   - **Attributes & content:** `attr`, `attr_i64`, `attr_u64`, `attr_if`, `bool_attr`, `classes() { c => c.add(...); c.add_if(...); }`, `class_attr`, `id_attr`, `name_attr`, `type_attr`, `value_attr`, `placeholder_attr`, `role_attr`, `for_attr`, `url_attr_safe`, `href_safe`, `src_safe`, `action_safe`, `formaction_safe`, `text`, `text_i64`, `text_u64`, `comment`, `raw_html_unsafe`.
+   - **Datastar & JSON (`quill.ds`):** `ds_on_click`, `ds_on`, `ds_show`, `ds_text`, `ds_bind`, `ds_indicator`, `ds_signals`, `ds_signals_json`, `json_script`, `write_sse_merge_fragment`, `write_sse_merge_fragment_with`.
 5. **Security S8 — Static-Only Datastar Expressions:**
    Datastar evaluates `data-on:*`, `data-show`, and `data-text` as JavaScript expressions—so HTML attribute escaping alone does **not** prevent XSS if user input is interpolated into them. Always pass compile-time string literals to `ds_on_click`, `ds_on`, `ds_show`, and `ds_text`, and pass all dynamic data through `ds_signals` (referenced via `$signalName`). Enforce this in CI with the bundled lexer-based linter:
    ```bash
@@ -242,7 +244,7 @@ fn render_todo_sse(out: u8[>..]&, list_title: const u8[:], items: const TodoItem
 
 `run_tests.sh` verifies:
 1. Security S8 linter unit suite (`tests/lint_test.py`) + lint check across library, examples, and tests (plus negative fixture rejection).
-2. `goose run` (TinyCC) across unit tests, OWASP XSS adversarial suite, and both `examples/*.goose`.
+2. `goose run` (TinyCC) across unit tests (including 64-level nesting, 64 KiB escaping stress, and 2,000-iteration escaping invariant fuzzer), OWASP XSS adversarial suite, both `examples/*.goose`, RFC 8259 JSON round-trip (`ds_signals` & `json_script`), and a 200-case Python `html.parser` DOM-equivalence fuzz verifier.
 3. `goose check --claims-json` static purity & abort-freedom verification.
 4. Hardened Clang + LTO + CFI compilation (`PIE`, `Full RELRO`, `NX Stack`), zero-`malloc` render-path audit, and ASan + UBSan execution.
 

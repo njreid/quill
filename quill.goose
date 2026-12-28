@@ -3,9 +3,12 @@
 //
 // Security properties:
 // - Text and attribute values are strictly escaped by default (`& < > " '`, NUL -> U+FFFD).
-// - Attribute names are validated against a strict safe ASCII character set.
-// - `href_safe`, `src_safe`, and `action_safe` reject `javascript:`, `data:`, and `vbscript:`
-//   schemes case-insensitively while ignoring leading/embedded ASCII whitespace & control chars.
+// - Tag names (`is_safe_tag_name`) and attribute names (`is_safe_attr_name`) are validated
+//   against strict safe ASCII character sets (WHATWG HTML5 §13.2.5.6).
+// - `url_attr_safe`, `href_safe`, `src_safe`, `action_safe`, and `formaction_safe` enforce a
+//   strict URL allow-list (`http`, `https`, `mailto`, `tel`, and relative URLs without leading `\`)
+//   while ignoring leading/scheme-embedded ASCII whitespace & control chars.
+// - `comment` neutralizes `>`, `--`, and NUL per WHATWG §13.1.6.
 // - `write_json_in_attr` escapes JSON strings safely for single- or double-quoted HTML
 //   attributes (`<`, `>`, `&`, `'`, `"`, `\`, control chars 0x00..0x1F / 0x7F, U+2028, U+2029).
 // - Raw HTML requires an explicit, auditable `raw_html_unsafe` call.
@@ -90,10 +93,38 @@ fn is_safe_attr_name(name: const u8[:]) -> bool {
     return true;
 }
 
-// Validates that a URL is safe for `href`, `src`, or `action` attributes.
-// Rejects `javascript:`, `data:`, and `vbscript:` schemes case-insensitively,
-// ignoring leading and scheme-embedded ASCII whitespace and control characters
-// (0x00..0x20, 0x7F) in accordance with WHATWG URL preprocessing.
+// Validates that an HTML/SVG tag name starts with an ASCII letter `[A-Za-z]`
+// (per WHATWG HTML5 §13.2.5.6) and contains only `[A-Za-z0-9:\-]`.
+fn is_safe_tag_name(tag: const u8[:]) -> bool {
+    if tag.len == 0 {
+        return false;
+    }
+    let first = tag[0];
+    let first_alpha = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z');
+    if !first_alpha {
+        return false;
+    }
+    for i in 1..tag.len {
+        let b = tag[i];
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == ':';
+        if !ok {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Validates that a URL is safe for executable URL attributes (`href`, `src`, `action`, `formaction`).
+// Uses a strict allow-list matching Go `html/template` and `a-h/templ`:
+// - Relative URLs (no scheme before '/', '?', '#') are allowed, except backslash-prefixed
+//   open-redirect forms (`\\evil.com`).
+// - Schemed URLs MUST match one of `http`, `https`, `mailto`, or `tel` (case-insensitive,
+//   stripping leading and scheme-embedded ASCII whitespace and control chars 0x00..0x20, 0x7F).
+// Automatically blocks `javascript:`, `data:`, `vbscript:`, `file:`, `blob:`, `about:`, etc.
 fn is_safe_url(url: const u8[:]) -> bool {
     let n = url.len;
     var i: i64 = 0;
@@ -101,6 +132,11 @@ fn is_safe_url(url: const u8[:]) -> bool {
     // Skip leading ASCII whitespace and control characters.
     while i < n && (url[i] <= 0x20 || url[i] == 0x7F) {
         i += 1;
+    }
+
+    // Reject leading backslash (browsers treat `\\host` as protocol-relative `//host`).
+    if i < n && url[i] == '\\' {
+        return false;
     }
 
     // Collect normalized scheme characters up to ':'.
@@ -134,13 +170,10 @@ fn is_safe_url(url: const u8[:]) -> bool {
         return true;
     }
     if scheme_overflow {
-        return true;
-    }
-    let sv: const u8[:] = scheme;
-    if sv == "javascript" || sv == "data" || sv == "vbscript" {
         return false;
     }
-    return true;
+    let sv: const u8[:] = scheme;
+    return sv == "http" || sv == "https" || sv == "mailto" || sv == "tel";
 }
 
 // Escapes a UTF-8 string as JSON string content safe inside single- or double-quoted
@@ -274,7 +307,7 @@ fn document<F>(out: u8[>..]&) {
 
 // Generic container element `<tag ...>...</tag>` with trailing block.
 fn elem<F>(h: Html&, tag: const u8[:]) {
-    assert(is_safe_attr_name(tag));
+    assert(is_safe_tag_name(tag));
     h.close_open_tag();
     h.out.push('<');
     h.out.append(tag);
@@ -286,20 +319,22 @@ fn elem<F>(h: Html&, tag: const u8[:]) {
     h.out.push('>');
 }
 
-// Generic void element `<tag ...>` with trailing block for attributes.
+// Generic void element `<tag ...>` with trailing block for attributes ONLY.
+// Asserts `h.tag_open` after `F()` so accidentally emitting children or text fails loudly.
 fn void_elem<F>(h: Html&, tag: const u8[:]) {
-    assert(is_safe_attr_name(tag));
+    assert(is_safe_tag_name(tag));
     h.close_open_tag();
     h.out.push('<');
     h.out.append(tag);
     h.tag_open = true;
     F();
+    assert(h.tag_open);
     h.close_open_tag();
 }
 
 // Generic void element `<tag>` without attributes.
 fn void_elem(h: Html&, tag: const u8[:]) {
-    assert(is_safe_attr_name(tag));
+    assert(is_safe_tag_name(tag));
     h.close_open_tag();
     h.out.push('<');
     h.out.append(tag);
@@ -307,8 +342,35 @@ fn void_elem(h: Html&, tag: const u8[:]) {
 }
 
 // ============================================================================
-// Text, Formatted Values & Explicit Raw HTML
+// Text, Formatted Values, Comments & Explicit Raw HTML
 // ============================================================================
+
+// Emits a safe HTML5 comment `<!-- ... -->` (WHATWG §13.1.6 compliant).
+// Neutralizes `>`, `--` (breaking `-->`, `--!>`, `<!--`), and raw NUL (`\x00` -> U+FFFD).
+fn comment(h: Html&, body: const u8[:]) {
+    h.close_open_tag();
+    h.out.append("<!-- ");
+    var prev_dash = false;
+    for b in body {
+        if b == 0 {
+            h.out.append("\xEF\xBF\xBD");
+            prev_dash = false;
+        } else if b == '>' {
+            h.out.append("&gt;");
+            prev_dash = false;
+        } else if b == '-' {
+            if prev_dash {
+                h.out.push(' ');
+            }
+            h.out.push('-');
+            prev_dash = true;
+        } else {
+            h.out.push(b);
+            prev_dash = false;
+        }
+    }
+    h.out.append(" -->");
+}
 
 // Emits HTML-escaped UTF-8 text inside the current element.
 fn text(h: Html&, s: const u8[:]) {
@@ -360,6 +422,26 @@ fn attr_i64(h: Html&, name: const u8[:], value: i64) {
     h.out.push('"');
 }
 
+// Emits an unsigned integer attribute ` name="123"`.
+fn attr_u64(h: Html&, name: const u8[:], value: u64) {
+    assert(h.tag_open);
+    assert(is_safe_attr_name(name));
+    h.out.push(' ');
+    h.out.append(name);
+    h.out.append("=\"");
+    format(h.out, value);
+    h.out.push('"');
+}
+
+// Emits an attribute ` name="escaped_value"` only when `enabled` is true.
+fn attr_if(h: Html&, name: const u8[:], value: const u8[:], enabled: bool) {
+    assert(h.tag_open);
+    assert(is_safe_attr_name(name));
+    if enabled {
+        attr(h, name, value);
+    }
+}
+
 // Emits a boolean HTML attribute ` name` when `enabled` is true.
 fn bool_attr(h: Html&, name: const u8[:], enabled: bool = true) {
     assert(h.tag_open);
@@ -370,7 +452,62 @@ fn bool_attr(h: Html&, name: const u8[:], enabled: bool = true) {
     }
 }
 
-fn class_attr(h: Html&, classes: const u8[:]) { attr(h, "class", classes); }
+// Zero-allocation conditional class-list builder (`h.classes() { c => ... }`).
+// Trims leading/trailing HTML ASCII whitespace and omits `class` entirely if none are added.
+struct Classes {
+    out: u8[>..]&,
+    count: i64,
+}
+
+fn is_html_space(b: u8) -> bool {
+    return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0C;
+}
+
+// Appends a class token (trimmed of leading/trailing ASCII whitespace) if non-empty.
+fn add(c: Classes&, token: const u8[:]) {
+    var s: i64 = 0;
+    var e: i64 = token.len;
+    while s < e && is_html_space(token[s]) {
+        s += 1;
+    }
+    while e > s && is_html_space(token[e - 1]) {
+        e -= 1;
+    }
+    if s >= e {
+        return;
+    }
+    if c.count == 0 {
+        c.out.append(" class=\"");
+    } else {
+        c.out.push(' ');
+    }
+    write_escaped_attr(c.out, token[s..e]);
+    c.count += 1;
+}
+
+// Conditionally appends a class token when `enabled` is true.
+fn add_if(c: Classes&, token: const u8[:], enabled: bool) {
+    if enabled {
+        add(c, token);
+    }
+}
+
+// Emits a conditional `class="..."` attribute using a trailing block `{ c => ... }`.
+// Temporarily sets `h.tag_open = false` inside `F` so stray `h.attr(...)` calls fail loudly.
+// Emits nothing if zero non-blank classes are added (no empty `class=""` or stray spaces).
+fn classes<F>(h: Html&) {
+    assert(h.tag_open);
+    h.tag_open = false;
+    let start_len = h.out.len;
+    var c = Classes { out: h.out, count: 0 };
+    F(c);
+    if h.out.len > start_len {
+        h.out.push('"');
+    }
+    h.tag_open = true;
+}
+
+fn class_attr(h: Html&, classes_str: const u8[:]) { attr(h, "class", classes_str); }
 fn id_attr(h: Html&, id: const u8[:]) { attr(h, "id", id); }
 fn name_attr(h: Html&, name: const u8[:]) { attr(h, "name", name); }
 fn type_attr(h: Html&, kind: const u8[:]) { attr(h, "type", kind); }
@@ -379,35 +516,20 @@ fn placeholder_attr(h: Html&, val: const u8[:]) { attr(h, "placeholder", val); }
 fn role_attr(h: Html&, val: const u8[:]) { attr(h, "role", val); }
 fn for_attr(h: Html&, target_id: const u8[:]) { attr(h, "for", target_id); }
 
-// Emits `href="..."` after validating `url` against dangerous URI schemes.
-// Unsafe URLs (`javascript:`, `data:`, `vbscript:`) are replaced with inert `#`.
-fn href_safe(h: Html&, url: const u8[:]) {
+// Generic safe URL attribute helper (covers `href`, `src`, `action`, `formaction`, `poster`,
+// `cite`, `xlink:href`, `<object data>`, etc.). Replaces disallowed schemes with `fallback`.
+fn url_attr_safe(h: Html&, name: const u8[:], url: const u8[:], fallback: const u8[:] = "#") {
     if is_safe_url(url) {
-        attr(h, "href", url);
+        attr(h, name, url);
     } else {
-        attr(h, "href", "#");
+        attr(h, name, fallback);
     }
 }
 
-// Emits `src="..."` after validating `url` against dangerous URI schemes.
-// Unsafe URLs are replaced with an empty string `""`.
-fn src_safe(h: Html&, url: const u8[:]) {
-    if is_safe_url(url) {
-        attr(h, "src", url);
-    } else {
-        attr(h, "src", "");
-    }
-}
-
-// Emits `action="..."` after validating `url` against dangerous URI schemes.
-// Unsafe URLs are replaced with inert `#`.
-fn action_safe(h: Html&, url: const u8[:]) {
-    if is_safe_url(url) {
-        attr(h, "action", url);
-    } else {
-        attr(h, "action", "#");
-    }
-}
+fn href_safe(h: Html&, url: const u8[:]) { url_attr_safe(h, "href", url, "#"); }
+fn src_safe(h: Html&, url: const u8[:]) { url_attr_safe(h, "src", url, ""); }
+fn action_safe(h: Html&, url: const u8[:]) { url_attr_safe(h, "action", url, "#"); }
+fn formaction_safe(h: Html&, url: const u8[:]) { url_attr_safe(h, "formaction", url, "#"); }
 
 // ============================================================================
 // Standard Container Elements
@@ -459,22 +581,43 @@ fn code<F>(h: Html&) { elem(h, "code", F); }
 fn pre<F>(h: Html&) { elem(h, "pre", F); }
 
 // ============================================================================
-// Standard Void Elements (With Optional Trailing Attribute Block)
+// Standard HTML5 Void Elements (With Optional Trailing Attribute Block)
 // ============================================================================
 
-fn input<F>(h: Html&) { void_elem(h, "input", F); }
-fn input(h: Html&) { void_elem(h, "input"); }
+fn area<F>(h: Html&) { void_elem(h, "area", F); }
+fn area(h: Html&) { void_elem(h, "area"); }
+
+fn base<F>(h: Html&) { void_elem(h, "base", F); }
+fn base(h: Html&) { void_elem(h, "base"); }
 
 fn br<F>(h: Html&) { void_elem(h, "br", F); }
 fn br(h: Html&) { void_elem(h, "br"); }
 
+fn col<F>(h: Html&) { void_elem(h, "col", F); }
+fn col(h: Html&) { void_elem(h, "col"); }
+
+fn embed<F>(h: Html&) { void_elem(h, "embed", F); }
+fn embed(h: Html&) { void_elem(h, "embed"); }
+
 fn hr<F>(h: Html&) { void_elem(h, "hr", F); }
 fn hr(h: Html&) { void_elem(h, "hr"); }
 
-fn meta<F>(h: Html&) { void_elem(h, "meta", F); }
-fn meta(h: Html&) { void_elem(h, "meta"); }
+fn img<F>(h: Html&) { void_elem(h, "img", F); }
+
+fn input<F>(h: Html&) { void_elem(h, "input", F); }
+fn input(h: Html&) { void_elem(h, "input"); }
 
 fn link<F>(h: Html&) { void_elem(h, "link", F); }
 fn link(h: Html&) { void_elem(h, "link"); }
 
-fn img<F>(h: Html&) { void_elem(h, "img", F); }
+fn meta<F>(h: Html&) { void_elem(h, "meta", F); }
+fn meta(h: Html&) { void_elem(h, "meta"); }
+
+fn source<F>(h: Html&) { void_elem(h, "source", F); }
+fn source(h: Html&) { void_elem(h, "source"); }
+
+fn track<F>(h: Html&) { void_elem(h, "track", F); }
+fn track(h: Html&) { void_elem(h, "track"); }
+
+fn wbr<F>(h: Html&) { void_elem(h, "wbr", F); }
+fn wbr(h: Html&) { void_elem(h, "wbr"); }

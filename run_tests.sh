@@ -97,6 +97,96 @@ grep -q "data: selector #todo-app" "$OUT_DIR/todo.sse"
 ! grep -q "</script>" "$OUT_DIR/todo.sse"
 echo "PASS [Example]: examples/datastar_todo.goose rendered safe Datastar SSE frame"
 
+"$GOOSE_BIN" run "$QUILL_ROOT/tests/quill_test.goose" -- --emit-json-roundtrip > "$OUT_DIR/json_roundtrip.html"
+python3 - "$OUT_DIR/json_roundtrip.html" <<'PY'
+import json, sys
+html = open(sys.argv[1], "r", encoding="utf-8").read().strip()
+pfx = "<div data-signals='"
+sfx = "'></div>"
+assert html.startswith(pfx) and html.endswith(sfx), f"Unexpected wrapper: {html!r}"
+raw_json = html[len(pfx):-len(sfx)]
+for forbidden in ("'", "<", ">", "&", "\u2028", "\u2029"):
+    assert forbidden not in raw_json, f"Forbidden raw char {forbidden!r} in attribute JSON"
+parsed = json.loads(raw_json)
+assert parsed["html"] == "<script>alert('xss' & \"hi\")</script>"
+assert parsed["ctrl"] == "a\x08b\tc\nd\x0ce\rf\x01\x1f\x7f\\"
+assert parsed["seps"] == "line\u2028para\u2029dash\u2014"
+assert parsed["utf8"] == "日本語 — café 🚀"
+assert parsed["neg"] == -9007199254740991
+assert parsed["pos"] == 9007199254740991
+assert abs(parsed["pi"] - 3.14159) < 1e-9
+assert parsed["zero"] == 0.0
+assert parsed["neg_zero"] == 0.0
+assert parsed["one"] == 1.0
+assert parsed["big_exp"] == 1e20
+assert abs(parsed["tiny_exp"] - 1e-20) < 1e-30
+assert abs(parsed["neg_tiny"] + 1e-20) < 1e-30
+assert parsed["nan_val"] is None
+assert parsed["ok"] is True
+assert parsed["none"] is None
+assert parsed["nested"] == {"k\"'<>&": "v\"'<>&"}
+print("PASS [JSON Round-Trip]: ds_signals decoded losslessly by RFC 8259 parser")
+PY
+
+"$GOOSE_BIN" run "$QUILL_ROOT/tests/quill_test.goose" -- --emit-json-script > "$OUT_DIR/json_script.html"
+python3 - "$OUT_DIR/json_script.html" <<'PY'
+import json, sys
+html = open(sys.argv[1], "r", encoding="utf-8").read().strip()
+pfx = '<script type="application/json" id="state-1" nonce="n0nce">'
+sfx = '</script>'
+assert html.startswith(pfx) and html.endswith(sfx), f"Unexpected json_script wrapper: {html!r}"
+body = html[len(pfx):-len(sfx)]
+for forbidden in ("</script>", "<!--", "<", ">", "&", "\u2028", "\u2029"):
+    assert forbidden not in body, f"Forbidden raw sequence {forbidden!r} in json_script body"
+parsed = json.loads(body)
+assert parsed == {
+    "breakout": "</script><script>alert(1)</script><!--",
+    "seps": "x\u2028y\u2029z",
+    "count": 42,
+}
+print("PASS [JSON Script]: json_script prevents </script> breakout and decodes losslessly")
+PY
+
+"$GOOSE_BIN" run "$QUILL_ROOT/tests/quill_test.goose" -- --emit-html5-parser-fuzz > "$OUT_DIR/dom_fuzz.tsv"
+python3 - "$OUT_DIR/dom_fuzz.tsv" <<'PY'
+import sys
+from html.parser import HTMLParser
+
+class SingleDivParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.starts = []
+        self.ends = []
+        self.data = []
+        self.comments = []
+    def handle_starttag(self, tag, attrs):
+        self.starts.append((tag, attrs))
+    def handle_endtag(self, tag):
+        self.ends.append(tag)
+    def handle_data(self, data):
+        self.data.append(data)
+    def handle_comment(self, data):
+        self.comments.append(data)
+
+lines = open(sys.argv[1], "r", encoding="utf-8").read().rstrip("\n").split("\n")
+assert len(lines) == 200, f"Expected 200 fuzz records, got {len(lines)}"
+for idx, line in enumerate(lines):
+    raw_hex, rendered = line.split("\t", 1)
+    expected = bytes.fromhex(raw_hex).decode("utf-8").replace("\x00", "\ufffd")
+    p = SingleDivParser()
+    p.feed(rendered)
+    p.close()
+    assert len(p.starts) == 1, f"row {idx}: expected 1 start tag, got {p.starts!r}"
+    assert p.ends == ["div"], f"row {idx}: expected ['div'] end tags, got {p.ends!r}"
+    assert p.comments == [], f"row {idx}: unexpected comment injection {p.comments!r}"
+    tag, attrs = p.starts[0]
+    assert tag == "div" and len(attrs) == 1 and attrs[0][0] == "data-v", f"row {idx}: bad attrs {attrs!r}"
+    assert attrs[0][1] == expected, f"row {idx}: attr mismatch {attrs[0][1]!r} != {expected!r}"
+    assert "".join(p.data) == expected, f"row {idx}: text mismatch {''.join(p.data)!r} != {expected!r}"
+
+print(f"PASS [HTML5 DOM Equivalence Fuzz]: {len(lines)} fuzzed inputs round-tripped through html.parser with 0 tag/attr/comment breakouts")
+PY
+
 echo ""
 echo "=== [3] Goose Static Claims Purity Audit (goose check --claims-json) ==="
 "$GOOSE_BIN" check --claims-json "$QUILL_ROOT/tests/quill_test.goose" > "$OUT_DIR/quill_claims.json"
@@ -121,7 +211,9 @@ pure_no_abort = (
     "quill::write_escaped_text",
     "quill::write_escaped_attr",
     "quill::is_safe_attr_name",
+    "quill::is_safe_tag_name",
     "quill::is_safe_url",
+    "quill::is_html_space",
     "quill::write_json_in_attr",
     "quill::is_safe_ds_event",
     "quill::is_safe_ds_signal_name",

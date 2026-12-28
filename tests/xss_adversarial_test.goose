@@ -86,12 +86,27 @@ fn test_adversarial_url_schemes() {
         "java\x00script:alert(1)",
         "j\ta\nv\ra\x01s\x02c\x03ript:alert(1)",
         "javascript :alert(1)",
+        "javascript:javascript:alert(1)",
         "data:text/html,<script>alert(1)</script>",
         "  DATA:text/html;base64,PHNjcmlwdD4=",
         "\x0B\x0Cda\tta:text/html,xss",
         "vbscript:MsgBox(1)",
         "  VbScRiPt:msgbox(1)",
         "\t\nvb\tscript:msgbox(1)",
+        // Strict allow-list rejections (inspired by Go html/template & a-h/templ)
+        "file:///etc/passwd",
+        "blob:https://example.com/uuid",
+        "about:blank",
+        "about:srcdoc",
+        "jscript:alert(1)",
+        "livescript:alert(1)",
+        "ms-msdt:/id",
+        "\\\\evil.com/phish",
+        "  \\\\evil.com/phish",
+        ":foo",
+        "very-long-disallowed-custom-scheme-name:payload",
+        // >20 leading/embedded control bytes before/inside scheme
+        "\x00\x01\x02\x03\x04\x05\x06\x07\x08\t\n\x0B\x0C\r\x0E\x0F\x10\x11\x12\x13\x14\x15javascript:alert(1)",
     ];
 
     var out: u8[>..] = [];
@@ -115,6 +130,29 @@ fn test_adversarial_url_schemes() {
             h.form() { h.action_safe(u); }
         }
         assert(out[..] == "<form action=\"#\"></form>");
+
+        out.clear();
+        quill::render(out) { h =>
+            h.button() { h.formaction_safe(u); }
+        }
+        assert(out[..] == "<button formaction=\"#\"></button>");
+    }
+
+    // Entity-obfuscated URLs: either rejected or `&` is strictly escaped to `&amp;`
+    // so the browser HTML parser never decodes `&#58;` / `&#106;` / `&colon;` into `javascript:`.
+    let entity_urls = [
+        "javascript&#58;alert(1)",
+        "&#106;avascript:alert(1)",
+        "javascript&colon;alert(1)",
+    ];
+    for eu in entity_urls {
+        out.clear();
+        quill::render(out) { h =>
+            h.a() { h.href_safe(eu); }
+        }
+        assert(!contains_bytes(out, "&#58;"));
+        assert(!contains_bytes(out, "&#106;"));
+        assert(!contains_bytes(out, "&colon;"));
     }
 
     // Safe URLs must be permitted and properly HTML-attribute-escaped.
@@ -127,6 +165,8 @@ fn test_adversarial_url_schemes() {
         "mailto:alice@example.com",
         "tel:+15551234567",
         "relative/file.html",
+        "//cdn.example.com/app.js",
+        "",
     ];
     for u in safe_urls {
         assert(quill::is_safe_url(u));
@@ -137,6 +177,64 @@ fn test_adversarial_url_schemes() {
         h.a() { h.href_safe("https://example.com/?a=1&b=\"x\""); }
     }
     assert(out[..] == "<a href=\"https://example.com/?a=1&amp;b=&quot;x&quot;\"></a>");
+}
+
+fn test_every_position_url_control_injection() {
+    // Inject every ASCII control/whitespace byte at every index 0..scheme.len of
+    // `javascript:`, `data:`, and `vbscript:` (inspired by a-h/templ & Go html/template).
+    let schemes = ["javascript", "data", "vbscript"];
+    let controls = "\t\n\r \x00\x0B\x0C\x7F";
+    var buf: u8[>..] = [];
+
+    for scheme in schemes {
+        for pos in scheme.len + 1 {
+            for ctrl in controls {
+                buf.clear();
+                if pos > 0 {
+                    buf.append(scheme[..pos]);
+                }
+                buf.push(ctrl);
+                if pos < scheme.len {
+                    buf.append(scheme[pos..]);
+                }
+                buf.append(":alert(1)");
+                assert(!quill::is_safe_url(buf[..]));
+            }
+        }
+    }
+}
+
+fn test_rcdata_element_breakouts() {
+    // RCDATA elements (`<title>`, `<textarea>`) and `<noscript>` must escape `<` and `>`
+    // so closing-tag breakouts cannot inject active `<script>` or event handlers.
+    var out: u8[>..] = [];
+    quill::render(out) { h =>
+        h.title() { h.text("</title><script>alert(1)</script>"); };
+    };
+    assert(out[..] == "<title>&lt;/title&gt;&lt;script&gt;alert(1)&lt;/script&gt;</title>");
+
+    out.clear();
+    quill::render(out) { h =>
+        h.title() { h.text("</TiTlE ><img src=x onerror=alert(1)>"); };
+    };
+    assert(out[..] == "<title>&lt;/TiTlE &gt;&lt;img src=x onerror=alert(1)&gt;</title>");
+
+    out.clear();
+    quill::render(out) { h =>
+        h.textarea() { h.text("</textarea><img src=x onerror=alert(1)>"); };
+    };
+    assert(out[..] == "<textarea>&lt;/textarea&gt;&lt;img src=x onerror=alert(1)&gt;</textarea>");
+
+    out.clear();
+    quill::render(out) { h =>
+        h.elem("noscript") {
+            h.img() {
+                h.src_safe("/fallback.png");
+                h.attr("alt", "</noscript><script>alert(1)</script>");
+            };
+        };
+    };
+    assert(out[..] == "<noscript><img src=\"/fallback.png\" alt=\"&lt;/noscript&gt;&lt;script&gt;alert(1)&lt;/script&gt;\"></noscript>");
 }
 
 fn test_adversarial_json_in_attr_and_ds_signals() {
@@ -227,28 +325,77 @@ fn test_adversarial_sse_framing_injection() {
 }
 
 fn test_validation_predicates_reject_hostile_names() {
-    assert(!quill::is_safe_attr_name(""));
-    assert(!quill::is_safe_attr_name("class onclick=alert(1)"));
-    assert(!quill::is_safe_attr_name("a\"b"));
-    assert(!quill::is_safe_attr_name("a'b"));
-    assert(!quill::is_safe_attr_name("a>b"));
-    assert(!quill::is_safe_attr_name("a<b"));
-    assert(!quill::is_safe_attr_name("a=b"));
-    assert(!quill::is_safe_attr_name("a\x00b"));
+    // Attribute names: reject empty, whitespace, solidus `/`, controls, quotes, backtick, `&`, non-ASCII
+    let bad_attrs = [
+        "",
+        "class onclick=alert(1)",
+        "x/onclick",
+        "a\"b",
+        "a'b",
+        "a>b",
+        "a<b",
+        "a=b",
+        "a`b",
+        "a&b",
+        "a\x00b",
+        "a\tb",
+        "a\nb",
+        "a\rb",
+        "a\x0Cb",
+        "a\x0Bb",
+        "a\x1Fb",
+        "a\x7Fb",
+        "a\xC2\x85b",
+    ];
+    for ba in bad_attrs {
+        assert(!quill::is_safe_attr_name(ba));
+    }
     assert(quill::is_safe_attr_name("data-on:click.prevent"));
+    assert(quill::is_safe_attr_name("aria-label"));
+    assert(quill::is_safe_attr_name("xlink:href"));
 
+    // Tag names (WHATWG §13.2.5.6): must start with ASCII letter, only `[A-Za-z0-9:\-]`
+    let bad_tags = [
+        "",
+        "123",
+        "-foo",
+        ".bar",
+        ":baz",
+        "div/x",
+        "div>x",
+        "div onclick=1",
+        "div\x00",
+        "div_x",
+        "div.x",
+    ];
+    for bt in bad_tags {
+        assert(!quill::is_safe_tag_name(bt));
+    }
+    assert(quill::is_safe_tag_name("div"));
+    assert(quill::is_safe_tag_name("h1"));
+    assert(quill::is_safe_tag_name("my-widget"));
+    assert(quill::is_safe_tag_name("svg:path"));
+
+    // Datastar event names
     assert(!quill::is_safe_ds_event(""));
     assert(!quill::is_safe_ds_event("click\" onload=\"alert(1)"));
     assert(!quill::is_safe_ds_event("click:evil"));
+    assert(!quill::is_safe_ds_event("click/evil"));
     assert(!quill::is_safe_ds_event("click\n"));
+    assert(!quill::is_safe_ds_event("click\t"));
+    assert(!quill::is_safe_ds_event("click\x00"));
     assert(quill::is_safe_ds_event("submit__prevent"));
     assert(quill::is_safe_ds_event("keydown.window"));
 
+    // Datastar signal names
     assert(!quill::is_safe_ds_signal_name(""));
     assert(!quill::is_safe_ds_signal_name("a\" onclick=\"alert(1)"));
+    assert(!quill::is_safe_ds_signal_name("a/b"));
     assert(!quill::is_safe_ds_signal_name("a b"));
+    assert(!quill::is_safe_ds_signal_name("a\x00b"));
     assert(quill::is_safe_ds_signal_name("form.email_addr"));
 
+    // SSE header values
     assert(!quill::is_safe_sse_header("#id\nevent: evil"));
     assert(!quill::is_safe_sse_header("#id\r\n"));
     assert(!quill::is_safe_sse_header("#id\x00"));
@@ -258,6 +405,8 @@ fn test_validation_predicates_reject_hostile_names() {
 fn main() {
     test_owasp_html_body_and_attr_breakouts();
     test_adversarial_url_schemes();
+    test_every_position_url_control_injection();
+    test_rcdata_element_breakouts();
     test_adversarial_json_in_attr_and_ds_signals();
     test_adversarial_sse_framing_injection();
     test_validation_predicates_reject_hostile_names();

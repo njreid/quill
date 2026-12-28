@@ -190,12 +190,15 @@ fn field_obj<F>(s: Signals&, key: const u8[:]) {
 }
 
 // Emits `data-signals='{...}'` using a structured trailing block `{ s => ... }`.
+// Temporarily sets `h.tag_open = false` so accidental `h.attr(...)` inside `F` fails loudly.
 fn ds_signals<F>(h: Html&) {
     assert(h.tag_open);
+    h.tag_open = false;
     h.out.append(" data-signals='{");
     var s = Signals { out: h.out, count: 0 };
     F(s);
     h.out.append("}'");
+    h.tag_open = true;
 }
 
 // Shorthand: emits `data-signals='{"key":"escaped_val"}'` for a single string signal.
@@ -212,6 +215,27 @@ fn ds_signals(h: Html&, key: const u8[:], val: const u8[:]) {
 // `data-signals="..."` attribute (for pre-encoded JSON from yyjson/codecs).
 fn ds_signals_json(h: Html&, raw_json: const u8[:]) {
     attr(h, "data-signals", raw_json);
+}
+
+// Emits a safe `<script type="application/json" ...>{...}</script>` block (inspired by
+// `a-h/templ` JSONScript and `phlex` json_escape). Because `Signals` escapes `<`, `>`, `&`,
+// `'`, `"`, control chars, and U+2028/U+2029 as `\uXXXX`, `</script>` and `<!--` breakouts
+// are structurally impossible inside RAWTEXT `<script>` state.
+fn json_script<F>(h: Html&, elem_id: const u8[:] = "", csp_nonce: const u8[:] = "") {
+    h.close_open_tag();
+    h.out.append("<script type=\"application/json\"");
+    h.tag_open = true;
+    if elem_id.len > 0 {
+        id_attr(h, elem_id);
+    }
+    if csp_nonce.len > 0 {
+        attr(h, "nonce", csp_nonce);
+    }
+    h.close_open_tag();
+    h.out.push('{');
+    var s = Signals { out: h.out, count: 0 };
+    F(s);
+    h.out.append("}</script>");
 }
 
 // ============================================================================
