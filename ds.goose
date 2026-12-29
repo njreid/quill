@@ -1,4 +1,4 @@
-// quill/ds.goose — Datastar attribute helpers and SSE merge-fragment framing.
+// quill/ds.goose — Datastar v1.0.0-RC.1+ attribute helpers and SSE patch framing.
 //
 // Security S8 Contract:
 // - `ds_on_click`, `ds_on`, `ds_show`, and `ds_text` MUST ONLY be called with
@@ -60,6 +60,18 @@ fn is_safe_sse_header(s: const u8[:]) -> bool {
         }
     }
     return true;
+}
+
+// Validates a Datastar v1.0.0-RC.1+ element patch mode against the strict allow-list.
+fn is_safe_ds_patch_mode(mode: const u8[:]) -> bool {
+    return mode == "outer"
+        || mode == "inner"
+        || mode == "replace"
+        || mode == "prepend"
+        || mode == "append"
+        || mode == "before"
+        || mode == "after"
+        || mode == "remove";
 }
 
 // ============================================================================
@@ -239,21 +251,60 @@ fn json_script<F>(h: Html&, elem_id: const u8[:] = "", csp_nonce: const u8[:] = 
 }
 
 // ============================================================================
-// Datastar SSE Merge-Fragment Framing
+// Datastar v1.0.0-RC.1+ SSE Patch Framing (`datastar-patch-elements` & `datastar-patch-signals`)
 // ============================================================================
 
-// Formats a Datastar SSE `datastar-merge-fragments` frame into `out`.
-// Splits `html_fragment` on CRLF (`\r\n`), LF (`\n`), and bare CR (`\r`),
-// prefixing every line with `data: fragments ` so multi-line payloads cannot
+// Internal helper: splits `payload` on CRLF (`\r\n`), LF (`\n`), and bare CR (`\r`),
+// prefixing every line with `line_prefix` (e.g. `"data: elements "` or `"data: signals "`)
+// so multi-line payloads cannot break SSE framing or inject synthetic SSE fields.
+// Replaces any raw NUL (`0x00`) with UTF-8 U+FFFD.
+fn write_sse_data_lines(out: u8[>..]&, line_prefix: const u8[:], payload: const u8[:]) {
+    let n = payload.len;
+    var i: i64 = 0;
+    while i < n {
+        out.append(line_prefix);
+        var seg_start = i;
+        while i < n && payload[i] != '\n' && payload[i] != '\r' {
+            if payload[i] == '\0' {
+                if i > seg_start { out.append(payload[seg_start..i]); }
+                out.append("\xEF\xBF\xBD");
+                i += 1;
+                seg_start = i;
+            } else {
+                i += 1;
+            }
+        }
+        if i > seg_start {
+            out.append(payload[seg_start..i]);
+        }
+        out.push('\n');
+
+        if i < n {
+            if payload[i] == '\r' && i + 1 < n && payload[i + 1] == '\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+// Formats a Datastar v1.0.0-RC.1+ SSE `datastar-patch-elements` frame into `out`.
+// Supports optional `selector` (`data: selector <sel>`), `event_id` (`id: <id>`),
+// and `mode` (`data: mode outer|inner|replace|prepend|append|before|after|remove`,
+// omitted when default `"outer"` or empty).
+// Splits `html_elements` on CRLF (`\r\n`), LF (`\n`), and bare CR (`\r`),
+// prefixing every line with `data: elements ` so multi-line payloads cannot
 // break SSE framing or inject synthetic SSE fields.
 // Replaces any raw NUL (`0x00`) with UTF-8 U+FFFD.
-fn write_sse_merge_fragment(
+fn write_sse_patch_elements(
     out: u8[>..]&,
-    html_fragment: const u8[:],
+    html_elements: const u8[:],
     selector: const u8[:] = "",
     event_id: const u8[:] = "",
+    mode: const u8[:] = "",
 ) {
-    out.append("event: datastar-merge-fragments\n");
+    out.append("event: datastar-patch-elements\n");
     if event_id.len > 0 {
         assert(is_safe_sse_header(event_id));
         out.append("id: ");
@@ -266,53 +317,91 @@ fn write_sse_merge_fragment(
         out.append(selector);
         out.push('\n');
     }
+    if mode.len > 0 {
+        assert(is_safe_ds_patch_mode(mode));
+        if mode != "outer" {
+            out.append("data: mode ");
+            out.append(mode);
+            out.push('\n');
+        }
+    }
 
-    let n = html_fragment.len;
-    if n == 0 {
-        out.append("data: fragments \n\n");
+    if html_elements.len == 0 {
+        if mode == "remove" {
+            out.push('\n');
+        } else {
+            out.append("data: elements \n\n");
+        }
         return;
     }
 
-    var i: i64 = 0;
-    while i < n {
-        out.append("data: fragments ");
-        var seg_start = i;
-        while i < n && html_fragment[i] != '\n' && html_fragment[i] != '\r' {
-            if html_fragment[i] == '\0' {
-                if i > seg_start { out.append(html_fragment[seg_start..i]); }
-                out.append("\xEF\xBF\xBD");
-                i += 1;
-                seg_start = i;
-            } else {
-                i += 1;
-            }
-        }
-        if i > seg_start {
-            out.append(html_fragment[seg_start..i]);
-        }
-        out.push('\n');
-
-        if i < n {
-            if html_fragment[i] == '\r' && i + 1 < n && html_fragment[i + 1] == '\n' {
-                i += 2;
-            } else {
-                i += 1;
-            }
-        }
-    }
+    write_sse_data_lines(out, "data: elements ", html_elements);
     out.push('\n');
 }
 
-// Convenience helper: renders an HTML fragment into a scope-freed scratch stack
-// and immediately frames it as a Datastar SSE `datastar-merge-fragments` event.
-fn write_sse_merge_fragment_with<F>(
+// Convenience helper: renders HTML elements into a scope-freed scratch stack
+// and immediately frames them as a Datastar v1.0.0-RC.1+ SSE `datastar-patch-elements` event.
+fn write_sse_patch_elements_with<F>(
     out: u8[>..]&,
     selector: const u8[:] = "",
     event_id: const u8[:] = "",
+    mode: const u8[:] = "",
 ) {
     var frag: u8[>..] = [];
     var h = Html { out: frag, tag_open: false };
     F(h);
     h.close_open_tag();
-    write_sse_merge_fragment(out, frag, selector, event_id);
+    write_sse_patch_elements(out, frag, selector, event_id, mode);
+}
+
+// Formats a Datastar v1.0.0-RC.1+ SSE `datastar-patch-signals` frame into `out`
+// using the zero-alloc `Signals` builder (every key and string value is escaped
+// through `write_json_in_attr`, guaranteeing single-line JSON with zero CR/LF/NUL).
+// Optional `only_if_missing` emits `data: onlyIfMissing true` when true.
+fn write_sse_patch_signals<F>(
+    out: u8[>..]&,
+    only_if_missing: bool = false,
+    event_id: const u8[:] = "",
+) {
+    out.append("event: datastar-patch-signals\n");
+    if event_id.len > 0 {
+        assert(is_safe_sse_header(event_id));
+        out.append("id: ");
+        out.append(event_id);
+        out.push('\n');
+    }
+    if only_if_missing {
+        out.append("data: onlyIfMissing true\n");
+    }
+    out.append("data: signals {");
+    var s = Signals { out: out, count: 0 };
+    F(s);
+    out.append("}\n\n");
+}
+
+// Formats a Datastar v1.0.0-RC.1+ SSE `datastar-patch-signals` frame from a
+// pre-serialized JSON object string. Splits on CRLF/LF/CR and prefixes every
+// line with `data: signals ` so multi-line JSON cannot break SSE framing.
+fn write_sse_patch_signals_json(
+    out: u8[>..]&,
+    raw_json: const u8[:],
+    only_if_missing: bool = false,
+    event_id: const u8[:] = "",
+) {
+    out.append("event: datastar-patch-signals\n");
+    if event_id.len > 0 {
+        assert(is_safe_sse_header(event_id));
+        out.append("id: ");
+        out.append(event_id);
+        out.push('\n');
+    }
+    if only_if_missing {
+        out.append("data: onlyIfMissing true\n");
+    }
+    if raw_json.len == 0 {
+        out.append("data: signals {}\n\n");
+        return;
+    }
+    write_sse_data_lines(out, "data: signals ", raw_json);
+    out.push('\n');
 }
