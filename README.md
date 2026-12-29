@@ -17,7 +17,7 @@ It leverages Goose's compile-time function values and trailing-block syntax to w
   - `comment(...)` neutralizes `>`, `--`, and NUL per WHATWG §13.1.6 so untrusted text cannot break out of HTML comments.
   - `ds_signals` and `json_script` escape JSON strings safely for HTML attributes and `<script type="application/json">` blocks (`write_json_in_attr`, escaping `<`, `>`, `&`, `'`, `"`, `\`, control chars, and U+2028/U+2029).
   - Raw HTML requires opting into `raw_html_unsafe(...)`.
-- **First-class Datastar & SSE support (`quill.ds`):** Reactive attributes (`ds_on_click`, `ds_on`, `ds_show`, `ds_text`, `ds_bind`, `ds_indicator`, `ds_signals`), safe `<script type="application/json">` (`json_script`), multi-line-safe `datastar-merge-fragments` SSE framing (`write_sse_merge_fragment_with`), and a standalone static-expression linter (`scripts/lint_static_ds.py`).
+- **First-class Datastar (`v1.0.0-RC.1+`) & SSE support (`quill.ds`):** Reactive attributes (`ds_on_click`, `ds_on`, `ds_show`, `ds_text`, `ds_bind`, `ds_indicator`, `ds_signals`), safe `<script type="application/json">` (`json_script`), multi-line-safe `datastar-patch-elements` (`write_sse_patch_elements`, `write_sse_patch_elements_with`) and `datastar-patch-signals` (`write_sse_patch_signals`, `write_sse_patch_signals_json`) SSE framing, and a standalone static-expression linter (`scripts/lint_static_ds.py`).
 - **Pure & abort-free core primitives:** Verified via `goose check --claims-json` (`effects == []` across all library functions; core escaping/validation primitives proven `aborts == []`).
 
 ---
@@ -28,7 +28,7 @@ Declare `quill` in your program's **root `.goose` file** using Goose's built-in 
 
 ```goose
 import quill from "njreid/quill@main";
-// Optional: Datastar attributes & SSE merge-fragment helpers
+// Optional: Datastar v1.0.0-RC.1+ attributes & SSE patch helpers
 import quill.ds;
 ```
 
@@ -133,7 +133,7 @@ fn render_page(out: u8[>..]&, site_title: const u8[:], articles: const Article[>
 
 ---
 
-## Complete Example: Datastar Reactive Component + SSE Merge Fragment
+## Complete Example: Datastar (`v1.0.0-RC.1+`) Reactive Component + SSE Patch
 
 See [`examples/datastar_todo.goose`](examples/datastar_todo.goose) (run with `goose run examples/datastar_todo.goose`):
 
@@ -148,7 +148,7 @@ struct TodoItem {
 }
 
 fn render_todo_sse(out: u8[>..]&, list_title: const u8[:], items: const TodoItem[>..]&, rev_id: const u8[:]) {
-    quill::write_sse_merge_fragment_with(out, "#todo-app", rev_id) { h =>
+    quill::write_sse_patch_elements_with(out, "#todo-app", rev_id) { h =>
         h.section() {
             h.id_attr("todo-app");
             // Dynamic data flows exclusively through ds_signals (escaped with write_json_in_attr)
@@ -225,7 +225,7 @@ fn render_todo_sse(out: u8[>..]&, list_title: const u8[:], items: const TodoItem
    - **Containers:** `html`, `head`, `title`, `body`, `div`, `span`, `p`, `section`, `header`, `footer`, `main_el`, `nav`, `article`, `aside`, `h1`–`h6`, `ul`, `ol`, `li`, `table`, `thead`, `tbody`, `tfoot`, `tr`, `th`, `td`, `form`, `label`, `button`, `a`, `template`, `select`, `option`, `textarea`, `strong`, `em`, `code`, `pre`, plus arbitrary `elem("tag")`.
    - **Void elements (all 13 HTML5 voids):** `area`, `base`, `br`, `col`, `embed`, `hr`, `img`, `input`, `link`, `meta`, `source`, `track`, `wbr`, plus arbitrary `void_elem("tag")` (available both with and without a trailing attribute block).
    - **Attributes & content:** `attr`, `attr_i64`, `attr_u64`, `attr_if`, `bool_attr`, `classes() { c => c.add(...); c.add_if(...); }`, `class_attr`, `id_attr`, `name_attr`, `type_attr`, `value_attr`, `placeholder_attr`, `role_attr`, `for_attr`, `url_attr_safe`, `href_safe`, `src_safe`, `action_safe`, `formaction_safe`, `text`, `text_i64`, `text_u64`, `comment`, `raw_html_unsafe`.
-   - **Datastar & JSON (`quill.ds`):** `ds_on_click`, `ds_on`, `ds_show`, `ds_text`, `ds_bind`, `ds_indicator`, `ds_signals`, `ds_signals_json`, `json_script`, `write_sse_merge_fragment`, `write_sse_merge_fragment_with`.
+   - **Datastar `v1.0.0-RC.1+` & JSON (`quill.ds`):** `ds_on_click`, `ds_on`, `ds_show`, `ds_text`, `ds_bind`, `ds_indicator`, `ds_signals`, `ds_signals_json`, `json_script`, `write_sse_patch_elements`, `write_sse_patch_elements_with`, `write_sse_patch_signals`, `write_sse_patch_signals_json`.
 5. **Security S8 — Static-Only Datastar Expressions:**
    Datastar evaluates `data-on:*`, `data-show`, and `data-text` as JavaScript expressions—so HTML attribute escaping alone does **not** prevent XSS if user input is interpolated into them. Always pass compile-time string literals to `ds_on_click`, `ds_on`, `ds_show`, and `ds_text`, and pass all dynamic data through `ds_signals` (referenced via `$signalName`). Enforce this in CI with the bundled lexer-based linter:
    ```bash

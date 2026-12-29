@@ -91,11 +91,12 @@ grep -q 'href="#"' "$OUT_DIR/blog.html"
 echo "PASS [Example]: examples/blog_page.goose rendered valid escaped HTML5"
 
 "$GOOSE_BIN" run "$QUILL_ROOT/examples/datastar_todo.goose" > "$OUT_DIR/todo.sse"
-grep -q "event: datastar-merge-fragments" "$OUT_DIR/todo.sse"
+grep -q "event: datastar-patch-elements" "$OUT_DIR/todo.sse"
 grep -q "id: rev-42" "$OUT_DIR/todo.sse"
 grep -q "data: selector #todo-app" "$OUT_DIR/todo.sse"
+grep -q "data: elements " "$OUT_DIR/todo.sse"
 ! grep -q "</script>" "$OUT_DIR/todo.sse"
-echo "PASS [Example]: examples/datastar_todo.goose rendered safe Datastar SSE frame"
+echo "PASS [Example]: examples/datastar_todo.goose rendered safe Datastar v1 SSE frame"
 
 "$GOOSE_BIN" run "$QUILL_ROOT/tests/quill_test.goose" -- --emit-json-roundtrip > "$OUT_DIR/json_roundtrip.html"
 python3 - "$OUT_DIR/json_roundtrip.html" <<'PY'
@@ -218,6 +219,7 @@ pure_no_abort = (
     "quill::is_safe_ds_event",
     "quill::is_safe_ds_signal_name",
     "quill::is_safe_sse_header",
+    "quill::is_safe_ds_patch_mode",
 )
 for fn_name in pure_no_abort:
     assert fn_name in by_name, f"Missing {fn_name} in claims output"

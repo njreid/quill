@@ -1,4 +1,4 @@
-// Complete standalone example: reactive Datastar UI + SSE merge-fragment framing
+// Complete standalone example: reactive Datastar v1.0.0-RC.1+ UI + SSE patch framing
 // using `quill` and `quill.ds` with zero heap allocation and S8 static-expression safety.
 //
 // Run from the repo root:
@@ -16,7 +16,7 @@ struct TodoItem {
 }
 
 fn render_todo_sse(out: u8[>..]&, list_title: const u8[:], items: const TodoItem[>..]&, rev_id: const u8[:]) {
-    quill::write_sse_merge_fragment_with(out, "#todo-app", rev_id) { h =>
+    quill::write_sse_patch_elements_with(out, "#todo-app", rev_id) { h =>
         h.section() {
             h.id_attr("todo-app");
             // Dynamic data flows strictly into Datastar via `ds_signals` (JSON-in-attribute escaped).

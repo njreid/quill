@@ -263,33 +263,75 @@ fn test_datastar_helpers_and_signals() {
     assert(out2[..] == expected2);
 }
 
-fn test_sse_merge_fragment_framing() {
-    // 1. Single-line fragment without selector/id
+fn test_sse_patch_elements_and_signals_framing() {
+    // 1. Single-line elements without selector/id/mode
     var sse1: u8[>..] = [];
-    quill::write_sse_merge_fragment(sse1, "<div id=\"x\">ok</div>");
-    assert(sse1[..] == "event: datastar-merge-fragments\ndata: fragments <div id=\"x\">ok</div>\n\n");
+    quill::write_sse_patch_elements(sse1, "<div id=\"x\">ok</div>");
+    assert(sse1[..] == "event: datastar-patch-elements\ndata: elements <div id=\"x\">ok</div>\n\n");
 
-    // 2. Multi-line fragment with LF, CRLF, and bare CR + selector + event_id
+    // 2. Multi-line elements with LF, CRLF, and bare CR + selector + event_id + default mode ("outer" omitted)
     var sse2: u8[>..] = [];
-    quill::write_sse_merge_fragment(sse2, "<div>\n  <span>a</span>\r\n  <span>b</span>\r</div>", "#target", "lsn-42");
-    let expected2 = "event: datastar-merge-fragments\nid: lsn-42\ndata: selector #target\ndata: fragments <div>\ndata: fragments   <span>a</span>\ndata: fragments   <span>b</span>\ndata: fragments </div>\n\n";
+    quill::write_sse_patch_elements(sse2, "<div>\n  <span>a</span>\r\n  <span>b</span>\r</div>", "#target", "lsn-42", "outer");
+    let expected2 = "event: datastar-patch-elements\nid: lsn-42\ndata: selector #target\ndata: elements <div>\ndata: elements   <span>a</span>\ndata: elements   <span>b</span>\ndata: elements </div>\n\n";
     assert(sse2[..] == expected2);
 
-    // 3. Empty fragment
+    // 3. Empty elements (default mode) vs remove mode
     var sse3: u8[>..] = [];
-    quill::write_sse_merge_fragment(sse3, "");
-    assert(sse3[..] == "event: datastar-merge-fragments\ndata: fragments \n\n");
+    quill::write_sse_patch_elements(sse3, "");
+    assert(sse3[..] == "event: datastar-patch-elements\ndata: elements \n\n");
 
-    // 4. Trailing-block convenience helper
+    var sse_rem: u8[>..] = [];
+    quill::write_sse_patch_elements(sse_rem, "", "#stale", "evt-rm", "remove");
+    assert(sse_rem[..] == "event: datastar-patch-elements\nid: evt-rm\ndata: selector #stale\ndata: mode remove\n\n");
+
+    // 4. Trailing-block convenience helper with explicit non-default mode
     var sse4: u8[>..] = [];
-    quill::write_sse_merge_fragment_with(sse4, "#list", "evt-9") { h =>
+    quill::write_sse_patch_elements_with(sse4, "#list", "evt-9", "append") { h =>
         h.div() {
             h.id_attr("list");
             h.text("Line 1\nLine 2");
         }
     }
-    let expected4 = "event: datastar-merge-fragments\nid: evt-9\ndata: selector #list\ndata: fragments <div id=\"list\">Line 1\ndata: fragments Line 2</div>\n\n";
+    let expected4 = "event: datastar-patch-elements\nid: evt-9\ndata: selector #list\ndata: mode append\ndata: elements <div id=\"list\">Line 1\ndata: elements Line 2</div>\n\n";
     assert(sse4[..] == expected4);
+
+    // 5. All non-default patch modes emit `data: mode <m>`
+    let non_default_modes = ["inner", "replace", "prepend", "append", "before", "after"];
+    for m in non_default_modes {
+        var sm: u8[>..] = [];
+        quill::write_sse_patch_elements(sm, "<p>x</p>", "#t", "", m);
+        assert(contains_bytes(sm, "event: datastar-patch-elements\n"));
+        assert(contains_bytes(sm, "data: selector #t\n"));
+        assert(contains_bytes(sm, "data: mode "));
+        assert(contains_bytes(sm, m));
+        assert(contains_bytes(sm, "\ndata: elements <p>x</p>\n\n"));
+    }
+
+    // 6. Patch signals (structured builder, default & onlyIfMissing + event_id)
+    var sig1: u8[>..] = [];
+    quill::write_sse_patch_signals(sig1) { s =>
+        s.field_str("status", "ready");
+        s.field_i64("count", 3);
+    };
+    assert(sig1[..] == "event: datastar-patch-signals\ndata: signals {\"status\":\"ready\",\"count\":3}\n\n");
+
+    var sig2: u8[>..] = [];
+    quill::write_sse_patch_signals(sig2, true, "sig-7") { s =>
+        s.field_bool("initialized", true);
+        s.field_str("note", "a\n<script>");
+    };
+    let expected_sig2 = "event: datastar-patch-signals\nid: sig-7\ndata: onlyIfMissing true\ndata: signals {\"initialized\":true,\"note\":\"a\\n\\u003cscript\\u003e\"}\n\n";
+    assert(sig2[..] == expected_sig2);
+
+    // 7. Patch signals (pre-serialized JSON & empty JSON fallback)
+    var sig3: u8[>..] = [];
+    quill::write_sse_patch_signals_json(sig3, "{\"a\":1}\n{\"b\":2}", false, "sig-8");
+    let expected_sig3 = "event: datastar-patch-signals\nid: sig-8\ndata: signals {\"a\":1}\ndata: signals {\"b\":2}\n\n";
+    assert(sig3[..] == expected_sig3);
+
+    var sig4: u8[>..] = [];
+    quill::write_sse_patch_signals_json(sig4, "");
+    assert(sig4[..] == "event: datastar-patch-signals\ndata: signals {}\n\n");
 }
 
 fn test_zero_alloc_scratch_reuse_loop() {
@@ -870,24 +912,24 @@ fn test_classes_trimming_and_sse_newline_edges() {
 
     // SSE newline edge cases: lone LF, lone CRLF, trailing LF, leading LF, double CRLF, NUL -> U+FFFD
     var sse: u8[>..] = [];
-    quill::write_sse_merge_fragment(sse, "\n");
-    assert(sse[..] == "event: datastar-merge-fragments\ndata: fragments \n\n");
+    quill::write_sse_patch_elements(sse, "\n");
+    assert(sse[..] == "event: datastar-patch-elements\ndata: elements \n\n");
 
     sse.clear();
-    quill::write_sse_merge_fragment(sse, "\r\n");
-    assert(sse[..] == "event: datastar-merge-fragments\ndata: fragments \n\n");
+    quill::write_sse_patch_elements(sse, "\r\n");
+    assert(sse[..] == "event: datastar-patch-elements\ndata: elements \n\n");
 
     sse.clear();
-    quill::write_sse_merge_fragment(sse, "a\n");
-    assert(sse[..] == "event: datastar-merge-fragments\ndata: fragments a\n\n");
+    quill::write_sse_patch_elements(sse, "a\n");
+    assert(sse[..] == "event: datastar-patch-elements\ndata: elements a\n\n");
 
     sse.clear();
-    quill::write_sse_merge_fragment(sse, "\na");
-    assert(sse[..] == "event: datastar-merge-fragments\ndata: fragments \ndata: fragments a\n\n");
+    quill::write_sse_patch_elements(sse, "\na");
+    assert(sse[..] == "event: datastar-patch-elements\ndata: elements \ndata: elements a\n\n");
 
     sse.clear();
-    quill::write_sse_merge_fragment(sse, "a\r\n\r\nb\x00c");
-    assert(sse[..] == "event: datastar-merge-fragments\ndata: fragments a\ndata: fragments \ndata: fragments b\xEF\xBF\xBDc\n\n");
+    quill::write_sse_patch_elements(sse, "a\r\n\r\nb\x00c");
+    assert(sse[..] == "event: datastar-patch-elements\ndata: elements a\ndata: elements \ndata: elements b\xEF\xBF\xBDc\n\n");
 }
 
 fn test_utf8_boundaries_truncated_sequences_and_64kb_stress() {
@@ -1136,7 +1178,7 @@ fn main() {
     test_escaping_and_raw_html_unsafe();
     test_write_json_in_attr_edge_cases();
     test_datastar_helpers_and_signals();
-    test_sse_merge_fragment_framing();
+    test_sse_patch_elements_and_signals_framing();
     test_zero_alloc_scratch_reuse_loop();
     test_deeply_nested_64_levels_recursive();
     test_deep_heterogeneous_document_and_empty_void_boundaries();

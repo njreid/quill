@@ -286,17 +286,18 @@ fn test_adversarial_json_in_attr_and_ds_signals() {
 fn test_adversarial_sse_framing_injection() {
     let hostile_html = "<div>ok</div>\nevent: datastar-execute-script\ndata: script alert(1)\n\n\r\nevent: evil\rdata: x\x00y";
     var sse: u8[>..] = [];
-    quill::write_sse_merge_fragment(sse, hostile_html, "#box", "evt-1");
+    quill::write_sse_patch_elements(sse, hostile_html, "#box", "evt-1", "inner");
 
     assert(has_zero_nul_bytes(sse));
     // Must end with blank-line SSE frame terminator `\n\n`.
     assert(sse.len >= 2 && sse[sse.len - 2] == '\n' && sse[sse.len - 1] == '\n');
 
     // Parse every line of the emitted SSE frame before the final blank line:
-    // Line 0: `event: datastar-merge-fragments`
+    // Line 0: `event: datastar-patch-elements`
     // Line 1: `id: evt-1`
     // Line 2: `data: selector #box`
-    // Every subsequent non-empty line MUST start with `data: fragments ` — ZERO injected SSE events!
+    // Line 3: `data: mode inner`
+    // Every subsequent non-empty line MUST start with `data: elements ` — ZERO injected SSE events!
     var line_no = 0;
     var i: i64 = 0;
     let body_end = sse.len - 1; // exclude the final blank line's `\n`
@@ -308,20 +309,61 @@ fn test_adversarial_sse_framing_injection() {
         }
         let line = sse[line_start..i];
         if line_no == 0 {
-            assert(line == "event: datastar-merge-fragments");
+            assert(line == "event: datastar-patch-elements");
         } else if line_no == 1 {
             assert(line == "id: evt-1");
         } else if line_no == 2 {
             assert(line == "data: selector #box");
+        } else if line_no == 3 {
+            assert(line == "data: mode inner");
         } else {
-            let pfx = "data: fragments ";
+            let pfx = "data: elements ";
             assert(line.len >= pfx.len);
             assert(line[..pfx.len] == pfx);
         }
         line_no += 1;
         i += 1;
     }
-    assert(line_no >= 7);
+    assert(line_no >= 8);
+
+    // Patch-signals SSE injection defense: hostile multiline/NUL values stay single-line escaped JSON
+    var sig_sse: u8[>..] = [];
+    quill::write_sse_patch_signals(sig_sse, true, "sig-1") { s =>
+        s.field_str("evil", "ok\nevent: datastar-patch-elements\ndata: elements <script>alert(1)</script>\r\n\x00");
+    };
+    assert(has_zero_nul_bytes(sig_sse));
+    assert(sig_sse.len >= 2 && sig_sse[sig_sse.len - 2] == '\n' && sig_sse[sig_sse.len - 1] == '\n');
+    var sig_lines = 0;
+    var si: i64 = 0;
+    let sig_end = sig_sse.len - 1;
+    while si < sig_end {
+        var ls = si;
+        while si < sig_end && sig_sse[si] != '\n' {
+            assert(sig_sse[si] != '\r');
+            si += 1;
+        }
+        let l = sig_sse[ls..si];
+        if sig_lines == 0 {
+            assert(l == "event: datastar-patch-signals");
+        } else if sig_lines == 1 {
+            assert(l == "id: sig-1");
+        } else if sig_lines == 2 {
+            assert(l == "data: onlyIfMissing true");
+        } else {
+            let pfx = "data: signals ";
+            assert(l.len >= pfx.len && l[..pfx.len] == pfx);
+        }
+        sig_lines += 1;
+        si += 1;
+    }
+    assert(sig_lines == 4);
+
+    // Pre-serialized multi-line JSON injection defense
+    var raw_sig: u8[>..] = [];
+    quill::write_sse_patch_signals_json(raw_sig, "{\"a\":1}\nevent: evil\r\ndata: x\x00y");
+    assert(has_zero_nul_bytes(raw_sig));
+    assert(!contains_bytes(raw_sig, "\nevent: evil"));
+    assert(contains_bytes(raw_sig, "\ndata: signals event: evil\n"));
 }
 
 fn test_validation_predicates_reject_hostile_names() {
@@ -400,6 +442,16 @@ fn test_validation_predicates_reject_hostile_names() {
     assert(!quill::is_safe_sse_header("#id\r\n"));
     assert(!quill::is_safe_sse_header("#id\x00"));
     assert(quill::is_safe_sse_header("#ledger-rows"));
+
+    // Datastar v1.0.0-RC.1+ element patch modes
+    let valid_modes = ["outer", "inner", "replace", "prepend", "append", "before", "after", "remove"];
+    for m in valid_modes {
+        assert(quill::is_safe_ds_patch_mode(m));
+    }
+    let bad_modes = ["", "morph", "outer\nevent: evil", "inner\r", "delete", "OUTER", "outer "];
+    for bm in bad_modes {
+        assert(!quill::is_safe_ds_patch_mode(bm));
+    }
 }
 
 fn main() {
